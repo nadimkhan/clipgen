@@ -1,0 +1,11 @@
+output/
+__pycache__/
+*.pyc
+.local/
+venv/
+.venv/
+*.mp4
+*.wav
+*.m4a
+*.vtt
+.env

@@ -101,7 +101,6 @@ def fetch_transcript(url, job_id):
     work_dir = OUTPUT_DIR / job_id
     work_dir.mkdir(parents=True, exist_ok=True)
     video_path = work_dir / "video.mp4"
-    vtt_path = work_dir / "transcript.vtt"
 
     # Always download video (needed for clip extraction)
     if not video_path.exists():
@@ -138,40 +137,23 @@ def fetch_transcript(url, job_id):
     duration = int(float(duration))
     print(f"  Title: {title} | Duration: {duration}s | Uploader: {uploader}")
 
-    # Try YouTube auto-subtitles (vtt)
-    print(f"\n[2/5] Fetching transcript...")
-    if not vtt_path.exists():
-        result = run([
-            "yt-dlp", "--write-auto-sub", "--sub-lang", "en",
-            "--skip-download", "-o", str(work_dir / "transcript"),
-            url
-        ], timeout=60, env=get_env())
-
-        # Find downloaded vtt
-        for f in work_dir.glob("*.vtt"):
-            f.rename(vtt_path)
-            break
-
-    # Parse VTT to segments
-    segments = []
-    if vtt_path.exists():
-        print(f"  Using YouTube subtitles")
-        text = vtt_path.read_text()
-        segments = parse_vtt(text)
-    else:
-        print(f"  No subtitles found, will use Whisper on audio")
-        audio_path = work_dir / "audio.wav"
-        if not audio_path.exists():
-            exec(["ffmpeg", "-y", "-i", str(video_path),
-                  "-vn", "-ar", "16000", "-ac", "1", "-q:a", "2", str(audio_path)])
-        # Use faster-whisper
-        from faster_whisper import WhisperModel
-        model = WhisperModel(WHISPER_MODEL, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE)
-        segments, _ = model.transcribe(str(audio_path), word_timestamps=True)
-        segments = [
-            {"start": s.start, "end": s.end, "text": s.text.strip()}
-            for s in segments
-        ]
+    # Use Whisper for clean transcript (avoids YouTube VTT word-timing issues)
+    print(f"\n[2/5] Transcribing with Whisper...")
+    audio_path = work_dir / "audio.wav"
+    if not audio_path.exists():
+        exec(["ffmpeg", "-y", "-i", str(video_path),
+              "-vn", "-ar", "16000", "-ac", "1", "-q:a", "2", str(audio_path)])
+        print(f"  Audio extracted: {audio_path.stat().st_size / 1024 / 1024:.1f} MB")
+    from faster_whisper import WhisperModel
+    print(f"  Loading Whisper model ({WHISPER_MODEL})...")
+    model = WhisperModel(WHISPER_MODEL, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE)
+    print(f"  Transcribing...")
+    segments, _ = model.transcribe(str(audio_path), word_timestamps=True)
+    segments = [
+        {"start": float(s.start), "end": float(s.end), "text": s.text.strip()}
+        for s in segments if s.text.strip()
+    ]
+    print(f"  {len(segments)} segments transcribed")
 
     transcript_text = " ".join(seg["text"] for seg in segments)
     return {
@@ -469,14 +451,21 @@ def extract_and_render_short(short_plan, video_path, work_dir):
         str(cap_path)
     ])
 
-    # Copy to final output with audio
+    # Extract audio segment separately then remux (avoids -ss after -i input issue)
+    audio_clip = tmp_dir / "audio.aac"
+    exec([
+        "ffmpeg", "-y",
+        "-ss", str(start), "-i", str(video_path),
+        "-t", str(end - start),
+        "-vn", "-c:a", "aac", "-q:a", "2",
+        "-ar", "48000", "-ac", "2",
+        str(audio_clip)
+    ])
     exec([
         "ffmpeg", "-y",
         "-i", str(cap_path),
-        "-i", str(video_path),
-        "-ss", str(start), "-t", str(end - start),
-        "-map", "0:v", "-map", "1:a?",
-        "-c:v", "copy", "-c:a", "aac",
+        "-i", str(audio_clip),
+        "-c:v", "copy", "-c:a", "copy",
         "-shortest",
         str(out_path)
     ])
